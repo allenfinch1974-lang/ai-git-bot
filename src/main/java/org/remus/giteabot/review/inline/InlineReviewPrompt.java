@@ -27,7 +27,8 @@ public final class InlineReviewPrompt {
                 "title": "one line naming the problem",
                 "body": "why it is wrong and what to change (Markdown allowed; a ```suggestion block is fine)"}
              ],
-             "resolved_prior": []}
+             "resolved_prior": [],
+             "closed_prior": []}
 
             Rules:
             - Every diff line is prefixed with its number: [R12] is line 12 of the NEW file (use side "RIGHT"),
@@ -39,12 +40,32 @@ public final class InlineReviewPrompt {
               a small refactor) is "consider". When unsure, use "consider".
             - One finding per distinct problem; do not repeat a finding on several lines.
             - No problems: "findings": [].
+            - If, while writing a finding, you conclude the code is correct after all, leave the finding out:
+              never post a finding whose own text withdraws it (or mark it "withdrawn": true).
             - "resolved_prior": only on a re-review; list the ids of PRIOR FINDINGS that the new code fixes.
               Never report a prior finding again as a new finding: one that is not fixed simply stays open.
+            - "closed_prior": only on a re-review; PRIOR FINDINGS that need no code change, as
+              {"id": "P1", "reason": "withdrawn" | "why_not_accepted", "note": "one line"}.
+              "withdrawn": the finding's own text concludes there is no defect.
+              "why_not_accepted": the latest reply on its thread explains why not, and checking the code
+              shows the reply is right. A reply that does not convince you: leave the id out (it stays open).
             """;
 
-    /** A prior bot finding still open on the PR, shown to the model on a re-review. */
-    public record PriorFinding(String id, String path, Integer line, String title) {
+    /** Longest excerpt of a finding's text or of a reply shown with a prior finding. */
+    static final int PRIOR_TEXT_LIMIT = 1200;
+
+    /**
+     * A prior bot finding still open on the PR, shown to the model on a re-review.
+     *
+     * @param detail      the finding's own text (so the model can see a finding that withdrew itself), or null
+     * @param latestReply the latest reply on its thread (e.g. a "Why not ..." answer), or null
+     */
+    public record PriorFinding(String id, String path, Integer line, String title, String detail,
+                               String latestReply) {
+
+        public PriorFinding(String id, String path, Integer line, String title) {
+            this(id, path, line, title, null, null);
+        }
     }
 
     /**
@@ -69,16 +90,29 @@ public final class InlineReviewPrompt {
             sb.append("\n**Additional Context:**\n").append(additionalContext).append("\n");
         }
         if (priorFindings != null && !priorFindings.isEmpty()) {
-            sb.append("\n**PRIOR FINDINGS still open** (put an id in resolved_prior only if the diff below fixes it):\n");
+            sb.append("\n**PRIOR FINDINGS still open** (put an id in resolved_prior only if the diff below fixes it, in closed_prior only if it needs no fix):\n");
             for (PriorFinding p : priorFindings) {
                 sb.append("- ").append(p.id()).append(": `").append(p.path()).append("`");
                 if (p.line() != null) {
                     sb.append(" line ").append(p.line());
                 }
                 sb.append(" — ").append(p.title()).append("\n");
+                appendQuoted(sb, "finding text", p.detail());
+                appendQuoted(sb, "latest reply on the thread", p.latestReply());
             }
         }
         sb.append("\n**Diff:**\n```diff\n").append(annotatedDiff).append("\n```");
         return sb.toString();
+    }
+
+    private static void appendQuoted(StringBuilder sb, String label, String text) {
+        if (text == null || text.isBlank()) {
+            return;
+        }
+        String t = text.replaceAll("(?s)<!--.*?-->", "").strip();
+        if (t.length() > PRIOR_TEXT_LIMIT) {
+            t = t.substring(0, PRIOR_TEXT_LIMIT) + " …";
+        }
+        sb.append("  - ").append(label).append(": ").append(t.replace("\n", "\n    ")).append("\n");
     }
 }

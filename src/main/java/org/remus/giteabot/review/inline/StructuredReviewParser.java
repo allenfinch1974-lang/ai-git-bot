@@ -58,7 +58,18 @@ public final class StructuredReviewParser {
                     }
                 }
             }
-            return Optional.of(new StructuredReview(summary, findings, resolved));
+            List<StructuredReview.ClosedPrior> closed = new ArrayList<>();
+            JsonNode cl = first(root, "closed_prior", "closedPrior", "accepted_why_not", "withdrawn_prior");
+            if (cl != null && cl.isArray()) {
+                for (JsonNode n : cl) {
+                    String id = n.isTextual() ? n.asText() : text(n, "id");
+                    if (id != null && !id.isBlank()) {
+                        closed.add(new StructuredReview.ClosedPrior(id.strip(),
+                                n.isObject() ? text(n, "reason") : null, n.isObject() ? text(n, "note", "why") : null));
+                    }
+                }
+            }
+            return Optional.of(new StructuredReview(summary, findings, resolved, closed));
         } catch (Exception e) {
             log.warn("Could not parse structured review JSON: {}", e.getMessage());
             return Optional.empty();
@@ -75,6 +86,10 @@ public final class StructuredReviewParser {
         String body = text(n, "body", "comment", "message", "description", "detail");
         if ((title == null || title.isBlank()) && (body == null || body.isBlank())) {
             return Optional.empty();
+        }
+        JsonNode withdrawn = n.get("withdrawn");
+        if (withdrawn != null && (withdrawn.asBoolean(false) || "true".equalsIgnoreCase(withdrawn.asText()))) {
+            return Optional.empty();       // the model took the finding back itself: there is nothing to post
         }
         return Optional.of(new ReviewFinding(path, line,
                 ReviewFinding.Side.parse(text(n, "side")),

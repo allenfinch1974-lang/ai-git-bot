@@ -81,4 +81,25 @@ class StructuredReviewParserTest {
         assertEquals(ReviewFinding.Severity.CONSIDER, ReviewFinding.Severity.parse("nit"));
         assertEquals(ReviewFinding.Severity.CONSIDER, ReviewFinding.Severity.parse(null));
     }
+
+    @Test
+    void aFindingTheModelWithdrewIsDropped() {
+        String raw = "{\"summary\":\"s\",\"findings\":["
+                + "{\"path\":\"a.py\",\"line\":1,\"severity\":\"must_fix\",\"title\":\"t\",\"body\":\"b\",\"withdrawn\":true},"
+                + "{\"path\":\"a.py\",\"line\":2,\"severity\":\"must_fix\",\"title\":\"real\",\"body\":\"b\",\"withdrawn\":false}]}";
+        StructuredReview r = StructuredReviewParser.parse(raw).orElseThrow();
+        assertEquals(1, r.findings().size());
+        assertEquals("real", r.findings().getFirst().title());
+    }
+
+    @Test
+    void closedPriorAcceptsObjectsAndBareIds() {
+        String raw = "{\"summary\":\"s\",\"findings\":[],\"closed_prior\":["
+                + "{\"id\":\"P1\",\"reason\":\"withdrawn\",\"note\":\"n\"},\"P2\"]}";
+        StructuredReview r = StructuredReviewParser.parse(raw).orElseThrow();
+        assertEquals(2, r.closedPrior().size());
+        assertEquals(StructuredReview.ClosedPrior.WITHDRAWN, r.closedPrior().get(0).reason());
+        assertEquals("n", r.closedPrior().get(0).note());
+        assertEquals(StructuredReview.ClosedPrior.WHY_NOT_ACCEPTED, r.closedPrior().get(1).reason());
+    }
 }

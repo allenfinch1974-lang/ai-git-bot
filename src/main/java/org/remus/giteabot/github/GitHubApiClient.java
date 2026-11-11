@@ -241,7 +241,8 @@ public class GitHubApiClient implements RepositoryApiClient {
                     pageInfo { hasNextPage endCursor }
                     nodes {
                       id isResolved isOutdated path line
-                      comments(first: 1) { nodes { databaseId body author { login } } }
+                      comments(first: 1) { totalCount nodes { databaseId body author { login } } }
+                      latest: comments(last: 1) { nodes { body author { login } } }
                     }
                   }
                 }
@@ -343,11 +344,23 @@ public class GitHubApiClient implements RepositoryApiClient {
             Object login = dig(comment, "author", "login");
             author = login == null ? null : login.toString();
         }
+        // the latest reply (a "Why not ..." answer, say), when the thread has more than its first comment
+        String replyAuthor = null;
+        String replyBody = null;
+        Object total = dig(m, "comments", "totalCount");
+        Object latest = dig(m, "latest", "nodes");
+        if (total instanceof Number t && t.intValue() > 1
+                && latest instanceof List<?> l && !l.isEmpty() && l.getLast() instanceof Map<?, ?> c) {
+            Map<String, Object> reply = (Map<String, Object>) c;
+            replyBody = (String) reply.get("body");
+            Object login = dig(reply, "author", "login");
+            replyAuthor = login == null ? null : login.toString();
+        }
         Integer line = m.get("line") instanceof Number n ? n.intValue() : null;
         return new ReviewThread((String) m.get("id"),
                 Boolean.TRUE.equals(m.get("isResolved")),
                 Boolean.TRUE.equals(m.get("isOutdated")),
-                (String) m.get("path"), line, firstId, author, body);
+                (String) m.get("path"), line, firstId, author, body, replyAuthor, replyBody);
     }
 
     @Override

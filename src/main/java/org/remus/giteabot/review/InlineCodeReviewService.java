@@ -17,6 +17,7 @@ import org.remus.giteabot.session.SessionService;
 import org.springframework.web.client.HttpClientErrorException;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -115,31 +116,29 @@ public class InlineCodeReviewService {
             DiffLineIndex fullIndex = DiffLineIndex.parse(fullDiff);
             Map<String, ReviewThread> priorById = new LinkedHashMap<>();
             List<InlineReviewPrompt.PriorFinding> priors = new ArrayList<>();
+            Set<String> reviewedPaths = DiffLineIndex.parse(reviewDiff).paths();
             if (incremental) {
-                Set<String> reviewedPaths = DiffLineIndex.parse(reviewDiff).paths();
                 int n = 0;
                 for (ReviewThread t : openThreads) {
-                    if (t.outdated() || reviewedPaths.contains(t.path()) || !fullIndex.paths().contains(t.path())) {
+                    // a thread with a reply (a "Why not ..." answer) is always shown, even when its code did
+                    // not change: the reply is what the model has to judge
+                    if (t.outdated() || reviewedPaths.contains(t.path()) || !fullIndex.paths().contains(t.path())
+                            || t.hasReply()) {
                         String id = "P" + (++n);
                         priorById.put(id, t);
                         priors.add(new InlineReviewPrompt.PriorFinding(id, t.path(), t.line(),
-                                InlineReviewComposer.titleOf(t.firstCommentBody())));
+                                InlineReviewComposer.titleOf(t.firstCommentBody()), t.firstCommentBody(),
+                                t.lastReplyBody()));
                     }
                 }
                 if (reviewDiff.isBlank() && priors.isEmpty()) {
                     // No model call, but still a (summary-only) review AT this head, so a merge gate that
                     // waits for "reviewed at the current head" is not left waiting forever.
                     log.info("New commits on PR #{} touch none of its reviewed hunks; posting a no-change note", prNumber);
-                    long openMust = openThreads.stream()
-                            .filter(t -> InlineReviewComposer.severityOf(t.firstCommentBody())
-                                    == ReviewFinding.Severity.MUST_FIX)
-                            .count();
                     List<String> notes = new ArrayList<>();
                     notes.add("the new commits since `" + shortSha(lastSha) + "` change no code that is reviewed here; "
                             + "nothing to re-review.");
-                    if (openMust > 0) {
-                        notes.add(openMust + " must-fix finding(s) from earlier reviews are still open.");
-                    }
+                    addEarlierOpenNote(notes, openMustFix(openThreads, Set.of()));
                     InlineReviewComposer.ComposedReview noChange =
                             composer.compose("", List.of(), fullIndex, headSha, List.of(), notes);
                     repositoryClient.submitInlineReview(owner, repo, prNumber, headSha, noChange.body(), List.of());
@@ -158,6 +157,7 @@ public class InlineCodeReviewService {
             List<String> summaries = new ArrayList<>();
             List<ReviewFinding> findings = new ArrayList<>();
             Set<String> resolvedIds = new LinkedHashSet<>();
+            Map<String, StructuredReview.ClosedPrior> closedById = new LinkedHashMap<>();
             List<String> notes = new ArrayList<>();
             int unprovenMustFix = 0;
             boolean incomplete = false;      // any part of the diff went unreviewed: the count fails closed
@@ -170,7 +170,7 @@ public class InlineCodeReviewService {
                 final boolean firstChunk = i == 0;
                 List<InlineReviewPrompt.PriorFinding> chunkPriors = priors.stream()
                         .filter(p -> chunkPaths.contains(p.path())
-                                || (firstChunk && !fullIndex.paths().contains(p.path()))
+                                || (firstChunk && !reviewedPaths.contains(p.path()))
                                 || (firstChunk && priorById.get(p.id()).outdated()))
                         .toList();
                 String userMessage = InlineReviewPrompt.buildUserMessage(prTitle, prBody,
@@ -187,6 +187,8 @@ public class InlineCodeReviewService {
                         Set<String> allowed = new LinkedHashSet<>();
                         chunkPriors.forEach(p -> allowed.add(p.id()));
                         r.resolvedPrior().stream().filter(allowed::contains).forEach(resolvedIds::add);
+                        r.closedPrior().stream().filter(c -> allowed.contains(c.id()))
+                                .forEach(c -> closedById.putIfAbsent(c.id(), c));
                     } else if (raw != null && !raw.isBlank()) {
                         // The model ignored the JSON contract: keep its words as summary text — and count
                         // the must-fix severities it named in them, so the summary marker can say the
@@ -216,8 +218,18 @@ public class InlineCodeReviewService {
             }
 
             List<String> resolvedNotes = acknowledgeResolved(owner, repo, prNumber, headSha, resolvedIds, priorById);
+            closedById.keySet().removeAll(resolvedIds);      // fixed wins over "no fix needed"
+            Set<String> closedIds = acknowledgeClosed(owner, repo, prNumber, headSha, closedById, priorById, notes);
+            Set<String> doneIds = new LinkedHashSet<>(resolvedIds);
+            doneIds.addAll(closedIds);
+            Set<ReviewThread> done = new HashSet<>();
+            for (String id : doneIds) {
+                if (priorById.get(id) != null) {
+                    done.add(priorById.get(id));
+                }
+            }
             List<ReviewThread> stillOpen = openThreads.stream()
-                    .filter(t -> !isResolvedNow(t, resolvedIds, priorById))
+                    .filter(t -> !done.contains(t))
                     .toList();
             int before = findings.size();
             findings.removeIf(f -> repeatsOpenThread(f, stillOpen));
@@ -225,13 +237,7 @@ public class InlineCodeReviewService {
                 notes.add((before - findings.size()) + " finding(s) repeated a thread that is still open and were not "
                         + "posted again.");
             }
-            long stillOpenMustFix = openThreads.stream()
-                    .filter(t -> InlineReviewComposer.severityOf(t.firstCommentBody()) == ReviewFinding.Severity.MUST_FIX)
-                    .filter(t -> !isResolvedNow(t, resolvedIds, priorById))
-                    .count();
-            if (stillOpenMustFix > 0) {
-                notes.add(stillOpenMustFix + " must-fix finding(s) from earlier reviews are still open.");
-            }
+            addEarlierOpenNote(notes, openMustFix(openThreads, done));
             if (incremental) {
                 notes.add("re-review of the hunks changed since `" + shortSha(lastSha) + "`.");
             }
@@ -307,6 +313,56 @@ public class InlineCodeReviewService {
         return resolvedNotes;
     }
 
+    /**
+     * Replies on and resolves the threads the model closed without a code change: a finding that withdrew
+     * itself, or one whose "Why not" reply the model accepted. The reply carries the same machine-readable
+     * confirmation as "Looks fixed", so the ship gate treats both alike.
+     *
+     * @return the ids whose thread was actually resolved (a failed call leaves the finding open)
+     */
+    private Set<String> acknowledgeClosed(String owner, String repo, Long prNumber, String headSha,
+                                          Map<String, StructuredReview.ClosedPrior> closedById,
+                                          Map<String, ReviewThread> priorById, List<String> notes) {
+        Set<String> closed = new LinkedHashSet<>();
+        for (StructuredReview.ClosedPrior c : closedById.values()) {
+            ReviewThread t = priorById.get(c.id());
+            if (t == null || t.id() == null) {
+                continue;
+            }
+            boolean withdrawn = StructuredReview.ClosedPrior.WITHDRAWN.equals(c.reason());
+            String text = withdrawn ? "Withdrawn: no defect" : "Accepted";
+            try {
+                if (t.firstCommentId() != null) {
+                    repositoryClient.replyToReviewComment(owner, repo, prNumber, t.firstCommentId(),
+                            "☑️ " + text + (c.note().isBlank() ? "." : ": " + c.note()) + " Resolving this thread."
+                                    + "\n\n<!-- ai-git-bot:confirmed head=" + (headSha != null ? headSha : "") + " -->");
+                }
+                repositoryClient.resolveReviewThread(owner, repo, t.id());
+                closed.add(c.id());
+                notes.add("closed without a code change (" + (withdrawn ? "withdrawn" : "why-not accepted") + "): "
+                        + InlineReviewComposer.titleOf(t.firstCommentBody()) + " (`" + t.path() + "`).");
+            } catch (Exception e) {
+                log.warn("Could not close thread {} on PR #{}: {}", t.id(), prNumber, e.getMessage());
+            }
+        }
+        return closed;
+    }
+
+    /** Must-fix threads from earlier reviews that are still open after this review closed {@code done}. */
+    static long openMustFix(List<ReviewThread> openThreads, Set<ReviewThread> done) {
+        return openThreads.stream()
+                .filter(t -> InlineReviewComposer.severityOf(t.firstCommentBody()) == ReviewFinding.Severity.MUST_FIX)
+                .filter(t -> !done.contains(t))
+                .count();
+    }
+
+    /** The one place the earlier-open note is written, so every path counts it the same way. */
+    static void addEarlierOpenNote(List<String> notes, long openMustFix) {
+        if (openMustFix > 0) {
+            notes.add(openMustFix + " must-fix finding(s) from earlier reviews are still open.");
+        }
+    }
+
     /** A new finding on (nearly) the same line of the same file as a still-open bot thread is a repeat. */
     static boolean repeatsOpenThread(ReviewFinding f, List<ReviewThread> stillOpen) {
         if (f.line() == null || f.side() != ReviewFinding.Side.RIGHT) {
@@ -321,14 +377,6 @@ public class InlineCodeReviewService {
         return false;
     }
 
-    private static boolean isResolvedNow(ReviewThread t, Set<String> resolvedIds, Map<String, ReviewThread> priorById) {
-        for (String id : resolvedIds) {
-            if (priorById.get(id) == t) {
-                return true;
-            }
-        }
-        return false;
-    }
 
     /** Unresolved threads that the bot started (identified by its hidden finding marker). */
     List<ReviewThread> openBotThreads(String owner, String repo, Long prNumber) {

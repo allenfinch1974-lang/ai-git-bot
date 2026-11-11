@@ -13,7 +13,21 @@ package org.remus.giteabot.repository.model;
  * @param firstCommentId    numeric id of the first comment (to reply to the thread)
  * @param firstCommentAuthor login of the first comment's author
  * @param firstCommentBody  body of the first comment
+ * @param lastReplyAuthor   login of the latest reply's author, or {@code null} when the thread has no reply
+ * @param lastReplyBody     body of the latest reply (e.g. a "Why not ..." answer), or {@code null}
  */
 public record ReviewThread(String id, boolean resolved, boolean outdated, String path, Integer line,
-                           Long firstCommentId, String firstCommentAuthor, String firstCommentBody) {
+                           Long firstCommentId, String firstCommentAuthor, String firstCommentBody,
+                           String lastReplyAuthor, String lastReplyBody) {
+
+    /** A thread without replies (or a provider that does not report them). */
+    public ReviewThread(String id, boolean resolved, boolean outdated, String path, Integer line,
+                        Long firstCommentId, String firstCommentAuthor, String firstCommentBody) {
+        this(id, resolved, outdated, path, line, firstCommentId, firstCommentAuthor, firstCommentBody, null, null);
+    }
+
+    /** Whether someone answered on the thread after the finding was posted. */
+    public boolean hasReply() {
+        return lastReplyBody != null && !lastReplyBody.isBlank();
+    }
 }

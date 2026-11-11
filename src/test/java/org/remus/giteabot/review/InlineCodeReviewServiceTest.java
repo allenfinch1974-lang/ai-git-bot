@@ -299,4 +299,139 @@ class InlineCodeReviewServiceTest {
         assertFalse(service.reviewPullRequestInline(payload()));
         verify(repo, never()).submitInlineReview(any(), any(), any(), any(), any(), anyList());
     }
+
+    // ---- #820: a withdrawn or why-not-answered must-fix finding is closed, and the note agrees ----
+
+    /** The #820 thread: a must-fix finding whose own text withdraws it, answered by the gauntlet's "Why not". */
+    private static ReviewThread pr820Thread() {
+        String body = InlineReviewComposer.renderComment(new ReviewFinding(
+                "migrations/mig_sweep_s2b_child_walls_2026-11-10.py", 121, ReviewFinding.Side.RIGHT,
+                ReviewFinding.Severity.MUST_FIX, "Lock-retry path sleeps after the last attempt",
+                "Re-reading carefully: the sleep/loop condition is correct ... No bug there either."));
+        return new ReviewThread("PRRT_kwDOTN5W58610apk", false, false,
+                "migrations/mig_sweep_s2b_child_walls_2026-11-10.py", 121, 300L, "ai_bot", body,
+                "allenfinch1974-lang", "Why not (the gauntlet's fix round 2): the reviewer's own text concludes "
+                        + "the loop condition is correct; there is no sleep after the last attempt.");
+    }
+
+    /** New commits that touch none of the PR's reviewed hunks (the #820 re-reviews' shape). */
+    private void noReviewedHunkChanged() {
+        GitHubReview prev = new GitHubReview();
+        prev.setId(5L);
+        prev.setBody(InlineReviewComposer.SUMMARY_MARKER_PREFIX + " must_fix=1 consider=0 head=" + OLD + " -->");
+        prev.setCommitId(OLD);
+        when(repo.getReviews("acme", "web", 7L)).thenReturn(List.of(prev));
+        when(repo.getCompareDiff("acme", "web", OLD, HEAD)).thenReturn(String.join("\n",
+                "diff --git a/README.md b/README.md", "--- a/README.md", "+++ b/README.md",
+                "@@ -1 +1 @@", "-a", "+b", ""));
+    }
+
+    private static final java.util.regex.Pattern MARKER_MUST_FIX =
+            java.util.regex.Pattern.compile("ai-git-bot:summary must_fix=(\\d+) consider=\\d+ head=");
+    private static final java.util.regex.Pattern NOTE_OPEN =
+            java.util.regex.Pattern.compile("(\\d+) must-fix finding\\(s\\) from earlier reviews are still open");
+
+    private static int markerMustFix(String body) {
+        var m = MARKER_MUST_FIX.matcher(body);
+        assertTrue(m.find(), "summary marker present");
+        return Integer.parseInt(m.group(1));
+    }
+
+    private static int noteOpen(String body) {
+        var m = NOTE_OPEN.matcher(body);
+        return m.find() ? Integer.parseInt(m.group(1)) : 0;
+    }
+
+    @Test
+    void pr820WithdrawnFindingAnsweredWithWhyNotIsClosedAndNotCountedOpen() {
+        noReviewedHunkChanged();
+        when(repo.getReviewThreads("acme", "web", 7L)).thenReturn(List.of(pr820Thread()));
+        ArgumentCaptor<String> userMessage = ArgumentCaptor.forClass(String.class);
+        when(ai.submitReviewPrompt(anyString(), isNull(), userMessage.capture())).thenReturn(
+                "{\"summary\":\"No new code.\",\"findings\":[],\"resolved_prior\":[],"
+                        + "\"closed_prior\":[{\"id\":\"P1\",\"reason\":\"withdrawn\","
+                        + "\"note\":\"the finding's own text concludes the loop is correct\"}]}");
+
+        assertTrue(service.reviewPullRequestInline(payload()));
+
+        // the replied-to thread goes to the model even though no reviewed code changed, with its text and reply
+        String sent = userMessage.getValue();
+        assertTrue(sent.contains("P1: `migrations/mig_sweep_s2b_child_walls_2026-11-10.py` line 121"));
+        assertTrue(sent.contains("No bug there either"));
+        assertTrue(sent.contains("Why not (the gauntlet's fix round 2)"));
+        verify(repo).replyToReviewComment(eq("acme"), eq("web"), eq(7L), eq(300L), contains("Withdrawn: no defect"));
+        verify(repo).replyToReviewComment(eq("acme"), eq("web"), eq(7L), eq(300L),
+                contains("<!-- ai-git-bot:confirmed head=" + HEAD));
+        verify(repo).resolveReviewThread("acme", "web", "PRRT_kwDOTN5W58610apk");
+        ArgumentCaptor<String> body = ArgumentCaptor.forClass(String.class);
+        captureComments(body);
+        assertFalse(body.getValue().contains("still open"), body.getValue());
+        assertEquals(0, markerMustFix(body.getValue()));
+        assertEquals(0, noteOpen(body.getValue()));
+    }
+
+    @Test
+    void acceptedWhyNotClosesTheThread() {
+        noReviewedHunkChanged();
+        when(repo.getReviewThreads("acme", "web", 7L)).thenReturn(List.of(pr820Thread()));
+        when(ai.submitReviewPrompt(anyString(), isNull(), anyString())).thenReturn(
+                "{\"summary\":\"s\",\"findings\":[],\"closed_prior\":[{\"id\":\"P1\","
+                        + "\"reason\":\"why_not_accepted\",\"note\":\"the reply is right\"}]}");
+
+        assertTrue(service.reviewPullRequestInline(payload()));
+
+        verify(repo).replyToReviewComment(eq("acme"), eq("web"), eq(7L), eq(300L), contains("Accepted: the reply is right"));
+        verify(repo).resolveReviewThread("acme", "web", "PRRT_kwDOTN5W58610apk");
+        ArgumentCaptor<String> body = ArgumentCaptor.forClass(String.class);
+        captureComments(body);
+        assertEquals(0, noteOpen(body.getValue()));
+        assertTrue(body.getValue().contains("closed without a code change (why-not accepted)"));
+    }
+
+    @Test
+    void rejectedWhyNotStaysOpenAndTheNoteCountsIt() {
+        noReviewedHunkChanged();
+        when(repo.getReviewThreads("acme", "web", 7L)).thenReturn(List.of(pr820Thread()));
+        when(ai.submitReviewPrompt(anyString(), isNull(), anyString())).thenReturn(
+                "{\"summary\":\"s\",\"findings\":[],\"resolved_prior\":[],\"closed_prior\":[]}");
+
+        assertTrue(service.reviewPullRequestInline(payload()));
+
+        verify(repo, never()).resolveReviewThread(any(), any(), any());
+        verify(repo, never()).replyToReviewComment(any(), any(), any(), any(), any());
+        ArgumentCaptor<String> body = ArgumentCaptor.forClass(String.class);
+        captureComments(body);
+        assertEquals(1, noteOpen(body.getValue()));
+        assertEquals(0, markerMustFix(body.getValue()));   // the marker counts this review's new findings only
+    }
+
+    @Test
+    void aFailedCloseLeavesTheFindingOpenInTheNote() {
+        noReviewedHunkChanged();
+        when(repo.getReviewThreads("acme", "web", 7L)).thenReturn(List.of(pr820Thread()));
+        when(ai.submitReviewPrompt(anyString(), isNull(), anyString())).thenReturn(
+                "{\"summary\":\"s\",\"findings\":[],\"closed_prior\":[\"P1\"]}");
+        doThrow(new RuntimeException("graphql down")).when(repo).resolveReviewThread(any(), any(), any());
+
+        assertTrue(service.reviewPullRequestInline(payload()));
+
+        ArgumentCaptor<String> body = ArgumentCaptor.forClass(String.class);
+        captureComments(body);
+        assertEquals(1, noteOpen(body.getValue()));
+    }
+
+    @Test
+    void anUnknownClosedIdClosesNothing() {
+        noReviewedHunkChanged();
+        when(repo.getReviewThreads("acme", "web", 7L)).thenReturn(List.of(pr820Thread()));
+        when(ai.submitReviewPrompt(anyString(), isNull(), anyString())).thenReturn(
+                "{\"summary\":\"s\",\"findings\":[],\"closed_prior\":[{\"id\":\"P7\",\"reason\":\"withdrawn\"}]}");
+
+        assertTrue(service.reviewPullRequestInline(payload()));
+
+        verify(repo, never()).resolveReviewThread(any(), any(), any());
+        ArgumentCaptor<String> body = ArgumentCaptor.forClass(String.class);
+        captureComments(body);
+        assertEquals(1, noteOpen(body.getValue()));
+    }
 }

@@ -219,8 +219,9 @@ class GitHubApiClientTest {
                         {"data":{"repository":{"pullRequest":{"reviewThreads":{
                           "pageInfo":{"hasNextPage":true,"endCursor":"C1"},
                           "nodes":[{"id":"T1","isResolved":false,"isOutdated":false,"path":"a.py","line":3,
-                            "comments":{"nodes":[{"databaseId":55,"body":"b <!-- ai-git-bot:finding severity=must_fix -->",
-                            "author":{"login":"bot"}}]}}]}}}}}""", MediaType.APPLICATION_JSON));
+                            "comments":{"totalCount":2,"nodes":[{"databaseId":55,"body":"b <!-- ai-git-bot:finding severity=must_fix -->",
+                            "author":{"login":"bot"}}]},
+                            "latest":{"nodes":[{"body":"Why not: it is fine","author":{"login":"human"}}]}}]}}}}}""", MediaType.APPLICATION_JSON));
         server.expect(requestTo("https://api.github.com/graphql"))
                 .andExpect(jsonPath("$.variables.cursor").value("C1"))
                 .andRespond(withSuccess("""
@@ -237,6 +238,9 @@ class GitHubApiClientTest {
         assertEquals(55L, threads.getFirst().firstCommentId());
         assertEquals("bot", threads.getFirst().firstCommentAuthor());
         assertEquals(3, threads.getFirst().line());
+        assertEquals("human", threads.getFirst().lastReplyAuthor());
+        assertEquals("Why not: it is fine", threads.getFirst().lastReplyBody());
+        assertFalse(threads.get(1).hasReply());
         assertTrue(threads.get(1).resolved());
         assertTrue(threads.get(1).outdated());
         assertNull(threads.get(1).line());
