@@ -9,9 +9,11 @@ import org.remus.giteabot.ai.AiClient;
 import org.remus.giteabot.ai.AiProviderMetadata;
 import org.remus.giteabot.ai.AiProviderRegistry;
 import org.remus.giteabot.ai.AuditingAiClient;
+import org.remus.giteabot.ai.FallbackAiClient;
 import org.remus.giteabot.ai.ProviderRetryNotifier;
 import org.remus.giteabot.ai.RetryAiClient;
 import org.remus.giteabot.aiusage.AiUsageService;
+import org.remus.giteabot.config.AiFallbackProperties;
 import org.remus.giteabot.config.AiRetryProperties;
 import org.remus.giteabot.config.AiUsageProperties;
 import org.springframework.stereotype.Service;
@@ -37,6 +39,14 @@ public class AiClientFactory {
     private final AiUsageProperties usageProperties;
     private final AiRetryProperties retryProperties;
     private final ProviderRetryNotifier retryNotifier;
+
+    /** NOCTRA review fallback (optional, so existing constructions keep working without one). */
+    private AiFallbackProperties fallbackProperties;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setFallbackProperties(AiFallbackProperties fallbackProperties) {
+        this.fallbackProperties = fallbackProperties;
+    }
 
     /** Cache key = integrationId, value = (updatedAt-millis, client). */
     private final ConcurrentMap<Long, CachedClient> cache = new ConcurrentHashMap<>();
@@ -77,7 +87,26 @@ public class AiClientFactory {
             abstractClient.setUsageProperties(usageProperties);
         }
         AiClient retrying = new RetryAiClient(client, retryProperties, retryNotifier);
-        return new AuditingAiClient(retrying, recorder);
+        AiClient audited = new AuditingAiClient(retrying, recorder);
+        String fallbackName = fallbackProperties == null ? null : fallbackProperties.getIntegrationName();
+        if (fallbackName == null || fallbackName.isBlank() || fallbackName.equals(integration.getName())) {
+            return audited;                  // the fallback itself never falls back
+        }
+        return new FallbackAiClient(audited, () -> fallbackClient(fallbackName), fallbackProperties.getCallTimeout());
+    }
+
+    /** NOCTRA: the review fallback's client, or {@code null} when no integration of that name exists. */
+    private AiClient fallbackClient(String name) {
+        try {
+            return aiIntegrationService.findAll().stream()
+                    .filter(i -> name.equals(i.getName()))
+                    .findFirst()
+                    .map(this::getClient)
+                    .orElse(null);
+        } catch (Exception e) {
+            log.warn("Could not load the review fallback integration '{}': {}", name, e.getMessage());
+            return null;
+        }
     }
 
     /**

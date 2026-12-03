@@ -162,6 +162,22 @@ class AiClientFactoryTest {
         assertNotSame(first, second);
     }
 
+    @Test
+    void getClient_withAFallbackName_wrapsEveryOtherIntegrationButNotTheFallbackItself() {
+        org.remus.giteabot.config.AiFallbackProperties fb = new org.remus.giteabot.config.AiFallbackProperties();
+        fb.setIntegrationName("review-fallback");
+        aiClientFactory.setFallbackProperties(fb);
+        AiIntegration primary = createIntegration("openai", "sk-test");
+        when(aiIntegrationService.decryptApiKey(primary)).thenReturn("sk-test");
+        assertInstanceOf(org.remus.giteabot.ai.FallbackAiClient.class, aiClientFactory.getClient(primary));
+
+        AiIntegration fallback = createIntegration("openai", "sk-test");
+        fallback.setId(2L);
+        fallback.setName("review-fallback");
+        when(aiIntegrationService.decryptApiKey(fallback)).thenReturn("sk-test");
+        assertInstanceOf(AuditingAiClient.class, aiClientFactory.getClient(fallback));
+    }
+
     private AiIntegration createIntegration(String providerType, String apiKey) {
         AiIntegration integration = new AiIntegration();
         integration.setId(1L);
