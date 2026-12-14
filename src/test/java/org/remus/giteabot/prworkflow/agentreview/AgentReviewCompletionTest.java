@@ -198,6 +198,75 @@ class AgentReviewCompletionTest {
         verifyNoInteractions(aiClient, workspaceService, eventHooks);
     }
 
+    @Test
+    void aReviewCommandAnswerCarriesTheMachineMarkerWithItsCountsAndHead() {
+        String head = "9f1c2d3e4a5b6c7d8e9f0a1b2c3d4e5f60718293";
+        WebhookPayload reviewPayload = payloadWithHeadSha(head);
+        when(aiClient.chatWithTools(anyList(), any(), anyList(), anyString(), isNull(), anyInt()))
+                .thenReturn(exploration(1), ChatTurn.text(
+                        "Must fix: 0 · Consider: 5 · at current head (diff against current base)"));
+
+        assertThat(service.answerClarification(reviewPayload, "review", 1))
+                .isEqualTo(AgentReviewService.ReviewResult.POSTED);
+
+        verify(repositoryClient).postPullRequestComment(eq("owner"), eq("repo"), eq(1L),
+                argThat(body -> body.contains(
+                        "<!-- ai-git-bot:summary must_fix=0 consider=5 head=" + head + " -->")));
+    }
+
+    @Test
+    void aReviewCommandAnswerThatStatesNoMustFixCountIsUnknownNeverZero() {
+        when(aiClient.chatWithTools(anyList(), any(), anyList(), anyString(), isNull(), anyInt()))
+                .thenReturn(exploration(1), ChatTurn.text("Looks fine to me overall."));
+
+        assertThat(service.answerClarification(payload, "re-review", 1))
+                .isEqualTo(AgentReviewService.ReviewResult.POSTED);
+
+        verify(repositoryClient).postPullRequestComment(eq("owner"), eq("repo"), eq(1L),
+                argThat(body -> body.contains("must_fix=unknown consider=0")));
+    }
+
+    @Test
+    void aPlainClarificationAnswerCarriesNoReviewMarker() {
+        when(aiClient.chatWithTools(anyList(), any(), anyList(), anyString(), isNull(), anyInt()))
+                .thenReturn(exploration(1), ChatTurn.text(
+                        "Must fix: 0 · Consider: 1 — the guard is on the server."));
+
+        assertThat(service.answerClarification(payload, "Why was this changed?", 1))
+                .isEqualTo(AgentReviewService.ReviewResult.POSTED);
+
+        verify(repositoryClient).postPullRequestComment(eq("owner"), eq("repo"), eq(1L),
+                argThat(body -> !body.contains("ai-git-bot:summary")));
+    }
+
+    @Test
+    void theMarkerHeadFallsBackToTheProviderWhenThePayloadCarriesNoSha() {
+        String head = "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f";
+        when(repositoryClient.getPullRequestDetails("owner", "repo", 1L))
+                .thenReturn(java.util.Map.of("head", java.util.Map.of("sha", head)));
+        when(aiClient.chatWithTools(anyList(), any(), anyList(), anyString(), isNull(), anyInt()))
+                .thenReturn(exploration(1), ChatTurn.text("Must fix: 2 · Consider: 1"));
+
+        assertThat(service.answerClarification(payload, "review", 1))
+                .isEqualTo(AgentReviewService.ReviewResult.POSTED);
+
+        verify(repositoryClient).postPullRequestComment(eq("owner"), eq("repo"), eq(1L),
+                argThat(body -> body.contains(
+                        "must_fix=2 consider=1 head=" + head + " -->")));
+    }
+
+    private WebhookPayload payloadWithHeadSha(String sha) {
+        try {
+            return AgentJackson.mapper().readValue("""
+                    {"repository":{"name":"repo","owner":{"login":"owner"}},
+                     "pull_request":{"number":1,"title":"Update example",
+                                     "head":{"ref":"feature","sha":"%s"}}}
+                    """.formatted(sha), WebhookPayload.class);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     private ChatTurn exploration(int round) {
         return new ChatTurn("Let me check the remaining files...",
                 List.of(new ToolCall("read-diff-" + round, "pr-diff",
