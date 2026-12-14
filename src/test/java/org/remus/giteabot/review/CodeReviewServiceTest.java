@@ -113,6 +113,41 @@ class CodeReviewServiceTest {
     }
 
     @Test
+    void reviewPullRequest_skipsGeneratedCanvasBundle_butReviewsEverySourceFile() {
+        WebhookPayload payload = createTestPayload();
+        ReviewSession session = new ReviewSession("testowner", "testrepo", 1L, null);
+
+        when(sessionService.getOrCreateSession("testowner", "testrepo", 1L, SESSION_PROMPT_KEY)).thenReturn(session);
+        when(sessionService.addMessage(any(), anyString(), anyString())).thenReturn(session);
+        when(repositoryClient.getPullRequestDiff("testowner", "testrepo", 1L))
+                .thenReturn("""
+                        diff --git a/noctra_live/core-backend/static/canvas/assets/index-3f2a9c.js b/noctra_live/core-backend/static/canvas/assets/index-3f2a9c.js
+                        +bundle
+                        diff --git a/noctra_live/core-backend/static/canvas/assets/index-3f2a9c.css b/noctra_live/core-backend/static/canvas/assets/index-3f2a9c.css
+                        +bundle
+                        diff --git a/canvas/src/main.tsx b/canvas/src/main.tsx
+                        +source
+                        diff --git a/noctra_live/core-backend/static/canvas/assets/logo.svg b/noctra_live/core-backend/static/canvas/assets/logo.svg
+                        +other asset
+                        diff --git a/noctra_live/core-backend/app/canvas.py b/noctra_live/core-backend/app/canvas.py
+                        +route
+                        """);
+        when(aiClient.submitReviewPrompt(eq(TEST_PROMPT), isNull(), anyString()))
+                .thenReturn("Looks good!");
+
+        codeReviewService.reviewPullRequest(payload, null);
+
+        ArgumentCaptor<String> userMessage = ArgumentCaptor.forClass(String.class);
+        verify(aiClient).submitReviewPrompt(eq(TEST_PROMPT), isNull(), userMessage.capture());
+        String sentToAi = userMessage.getValue();
+        assertTrue(sentToAi.contains("canvas/src/main.tsx"), "canvas source should reach the AI");
+        assertTrue(sentToAi.contains("app/canvas.py"), "backend source should reach the AI");
+        assertTrue(sentToAi.contains("logo.svg"), "only the generated index bundle is skipped");
+        assertFalse(sentToAi.contains("index-3f2a9c.js"), "generated canvas JS bundle should be stripped");
+        assertFalse(sentToAi.contains("index-3f2a9c.css"), "generated canvas CSS bundle should be stripped");
+    }
+
+    @Test
     void reviewPullRequest_emptyDiff_skipsReview() {
         WebhookPayload payload = createTestPayload();
 

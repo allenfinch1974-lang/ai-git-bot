@@ -28,6 +28,16 @@ public class CodeReviewService {
 
     static final int MAX_DIFF_CHARS_FOR_CONTEXT = 60000;
 
+    /**
+     * The generated Canvas bundle. Its hashed files are built from canvas/src and
+     * the canvas-bundle check proves they equal that build, so reviewing their
+     * contents adds no signal. Only these generated index files are skipped;
+     * every source file (canvas/src included) is still reviewed.
+     */
+    private static final List<String> GENERATED_CANVAS_BUNDLE_PATTERNS = List.of(
+            "**/static/canvas/assets/index-*.js",
+            "**/static/canvas/assets/index-*.css");
+
     private final RepositoryApiClient repositoryClient;
     private final AiClient aiClient;
     private final SessionService sessionService;
@@ -68,12 +78,15 @@ public class CodeReviewService {
     }
 
     /**
-     * Fetches the PR diff and strips any file sections matching the configured
-     * exclude patterns before it reaches chunking, enrichment, or the AI.
+     * Fetches the PR diff and strips the generated Canvas bundle plus any file
+     * sections matching the configured exclude patterns before it reaches
+     * chunking, enrichment, or the AI.
      */
     String fetchFilteredDiff(String owner, String repo, Long prNumber) {
         String diff = repositoryClient.getPullRequestDiff(owner, repo, prNumber);
-        return DiffFileFilter.filter(diff, excludedFilePatterns);
+        List<String> patterns = new ArrayList<>(GENERATED_CANVAS_BUNDLE_PATTERNS);
+        patterns.addAll(excludedFilePatterns);
+        return DiffFileFilter.filter(diff, patterns);
     }
 
     public boolean reviewPullRequest(WebhookPayload payload, String promptName) {
