@@ -28,6 +28,7 @@ import org.remus.giteabot.gitea.model.WebhookPayload;
 import org.remus.giteabot.mcp.McpOrchestrationService;
 import org.remus.giteabot.repository.PostReviewAction;
 import org.remus.giteabot.repository.RepositoryApiClient;
+import org.remus.giteabot.review.inline.InlineReviewComposer;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -91,6 +92,25 @@ public class AgentReviewService {
             Pattern.MULTILINE);
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+
+    /**
+     * A review asked for by a comment ({@code @bot review}) is answered by the
+     * clarification loop, whose answer is posted as a plain comment rather than
+     * a PR review. Such an answer still carries the hidden summary marker a
+     * normal review does, so tooling outside the bot (the ship gate's botmark)
+     * can read its must-fix count and the head it was written against. Only a
+     * review command's answer gets the marker; a real clarification does not.
+     */
+    static final Pattern REVIEW_COMMAND_PATTERN = Pattern.compile(
+            "(?i)^\\s*(?:re-?review|review)\\b");
+
+    /** "Must fix: 3" / "Must fix: at least 2" in a review command's answer. */
+    private static final Pattern ANSWER_MUST_FIX_PATTERN = Pattern.compile(
+            "(?i)must\\s+fix:\\s*(at\\s+least\\s+)?(\\d+)");
+
+    /** "Consider: 5" in a review command's answer. */
+    private static final Pattern ANSWER_CONSIDER_PATTERN = Pattern.compile(
+            "(?i)consider:\\s*(\\d+)");
 
     /**
      * Operator-configured severity thresholds for deterministic formal review
@@ -278,6 +298,17 @@ public class AgentReviewService {
      * a conversational agent loop. Formal review decisions are not applicable here.
      */
     public ReviewResult answerClarification(WebhookPayload payload, String userQuestion, int maxToolRounds) {
+        return answerClarification(payload, userQuestion, maxToolRounds, isReviewCommand(userQuestion));
+    }
+
+    /**
+     * @param reviewCommand when true the question is a review command
+     *                      ({@code @bot review}), so the posted answer carries the
+     *                      hidden summary marker a normal review does; a plain
+     *                      clarification does not get one.
+     */
+    ReviewResult answerClarification(WebhookPayload payload, String userQuestion, int maxToolRounds,
+                                     boolean reviewCommand) {
         String owner = payload.getRepository().getOwner().getLogin();
         String repo = payload.getRepository().getName();
         Long prNumber = payload.getPullRequest().getNumber();
@@ -337,7 +368,10 @@ public class AgentReviewService {
                 return ReviewResult.FAILED;
             }
 
-            repositoryClient.postPullRequestComment(owner, repo, prNumber, formatClarification(answer));
+            String body = reviewCommand
+                    ? formatReviewCommandAnswer(answer, resolveHeadSha(payload, owner, repo, prNumber))
+                    : formatClarification(answer);
+            repositoryClient.postPullRequestComment(owner, repo, prNumber, body);
             log.info("Clarification answered for PR #{} in {}/{}", prNumber, owner, repo);
             return ReviewResult.POSTED;
         } catch (Exception e) {
@@ -572,6 +606,87 @@ public class AgentReviewService {
     private String formatClarification(String answer) {
         return "## 🤖 Follow-up\n\n" + answer
                 + "\n\n---\n*Read-only agentic review follow-up by AI Git Bot*";
+    }
+
+    /** Whether a comment's question asks for a review ({@code review}, {@code re-review}). */
+    static boolean isReviewCommand(String question) {
+        return question != null && REVIEW_COMMAND_PATTERN.matcher(question).find();
+    }
+
+    /**
+     * Body for a review command's answer: the conversational heading it always
+     * had, plus the hidden summary marker a normal review carries, so the ship
+     * gate can read the answer like any other review.
+     */
+    String formatReviewCommandAnswer(String answer, String headSha) {
+        return formatClarification(answer) + "\n" + commandReviewMarker(answer, headSha);
+    }
+
+    /**
+     * The hidden marker a review command's answer carries:
+     * {@code <!-- ai-git-bot:summary must_fix=N consider=N head=<sha> -->}.
+     * The counts are the ones the answer itself states ("Must fix: 0 ·
+     * Consider: 5"); an answer that states no must-fix count, or only a lower
+     * bound of zero, says {@value InlineReviewComposer#UNKNOWN_COUNT} — never a
+     * number a gate reads as a clean review.
+     */
+    static String commandReviewMarker(String answer, String headSha) {
+        String mustFix = InlineReviewComposer.UNKNOWN_COUNT;
+        int consider = 0;
+        if (answer != null) {
+            Matcher mustFixMatch = ANSWER_MUST_FIX_PATTERN.matcher(answer);
+            if (mustFixMatch.find()) {
+                boolean lowerBound = mustFixMatch.group(1) != null;
+                int count = Integer.parseInt(mustFixMatch.group(2));
+                if (!lowerBound || count > 0) {
+                    mustFix = String.valueOf(count);
+                }
+            }
+            Matcher considerMatch = ANSWER_CONSIDER_PATTERN.matcher(answer);
+            if (considerMatch.find()) {
+                consider = Integer.parseInt(considerMatch.group(1));
+            }
+        }
+        StringBuilder marker = new StringBuilder();
+        marker.append(InlineReviewComposer.SUMMARY_MARKER_PREFIX)
+                .append(" must_fix=").append(mustFix)
+                .append(" consider=").append(consider);
+        if (headSha != null && !headSha.isBlank()) {
+            marker.append(" head=").append(headSha);
+        }
+        return marker.append(" -->").toString();
+    }
+
+    /**
+     * The full sha of the PR head the answer was written against. Prefers the
+     * webhook payload (hydrated by the comment handler); when it is absent —
+     * an {@code issue_comment} event that was not hydrated — it is fetched from
+     * the provider API. Returns {@code null} when it cannot be determined; the
+     * marker then names no head rather than a guessed one.
+     */
+    @SuppressWarnings("unchecked")
+    private String resolveHeadSha(WebhookPayload payload, String owner, String repo, long prNumber) {
+        if (payload.getPullRequest() != null && payload.getPullRequest().getHead() != null) {
+            String sha = payload.getPullRequest().getHead().getSha();
+            if (sha != null && !sha.isBlank()) {
+                return sha;
+            }
+        }
+        if (prNumber <= 0) {
+            return null;
+        }
+        try {
+            Map<String, Object> pr = repositoryClient.getPullRequestDetails(owner, repo, prNumber);
+            if (pr != null && pr.get("head") instanceof Map<?, ?> head
+                    && ((Map<String, Object>) head).get("sha") instanceof String sha
+                    && !sha.isBlank()) {
+                return sha;
+            }
+        } catch (Exception e) {
+            log.debug("agentic-review: could not resolve the PR head sha for {}/{}#{} ({})",
+                    owner, repo, prNumber, e.getClass().getSimpleName());
+        }
+        return null;
     }
 
     private void postErrorComment(String owner, String repo, Long prNumber,
